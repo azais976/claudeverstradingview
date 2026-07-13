@@ -1,0 +1,342 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════
+// ImpulseHunter — Stratégie XAUUSD M5 pour TradingView
+// Portage Pine Script de l'EA MQL5 ImpulseHunter.
+//
+// Concept : détection d'impulsions violentes à la clôture des bougies
+// M5 (corps vs ATR, clôture extrême, FVG, BOS), puis trade de la
+// continuation (AGGRESSIVE) ou du retracement (SNIPER).
+// Machine à états : SCAN → IMPULSE_DETECTED → WAIT_PULLBACK
+//                   → IN_TRADE → MANAGE → FLAT
+//
+// À attacher sur un graphique XAUUSD en unités de 5 minutes.
+// Détection 100 % sur bougies clôturées (zéro repaint) — la gestion
+// (BE, trailing, sorties) est réévaluée à chaque clôture de bougie
+// (limite de Pine : pas de gestion tick par tick en backtest).
+// ═══════════════════════════════════════════════════════════════════
+strategy("ImpulseHunter — XAUUSD M5", shorttitle = "ImpulseHunter",
+     overlay = true, initial_capital = 10000, pyramiding = 0,
+     calc_on_every_tick = false, process_orders_on_close = false,
+     max_boxes_count = 250, max_labels_count = 250)
+
+// ───────────────────────────────────────────────────────────────────
+// INPUTS
+// ───────────────────────────────────────────────────────────────────
+grpOpt = "═══ PARAMÈTRES OPTIMISABLES (les 6 seuls à optimiser) ═══"
+ImpulseATRMult  = input.float(1.5,  "Corps mini de l'impulsion (× ATR14)", minval = 0.1,  step = 0.25, group = grpOpt)
+MinScore        = input.int(3,      "Score minimum du signal (sur 4)",     minval = 1, maxval = 4,     group = grpOpt)
+RiskReward      = input.float(1.8,  "Ratio TP/SL (RR fixe)",               minval = 0.1,  step = 0.2,  group = grpOpt)
+RetracePct      = input.float(50.0, "% de retracement pour l'ordre sniper", minval = 0, maxval = 100, step = 10, group = grpOpt)
+OverextATRMult  = input.float(3.0,  "Veto sur-extension (|close−EMA50| × ATR)", minval = 0.5, step = 0.5, group = grpOpt)
+StagnationBars  = input.int(12,     "Sortie temporelle si < +0.5R après N bougies", minval = 1, group = grpOpt)
+
+grpCtx = "Contexte / Filtres (réglages fixes)"
+UseKillZones  = input.bool(true, "Kill zones 11h-15h / 17h-20h (heure de La Réunion, UTC+4)", group = grpCtx)
+MinATRPoints  = input.int(100,   "ATR(14) M5 minimum (ticks) — évite les marchés morts", minval = 0, group = grpCtx)
+UseBiasFilter = input.bool(true, "Exiger l'alignement avec le biais M15", group = grpCtx)
+
+grpEntry = "Entrées"
+EntryModeS        = input.string("SNIPER", "Mode d'entrée", options = ["AGGRESSIVE", "SNIPER"], group = grpEntry)
+SniperRefS        = input.string("RETRACE", "Référence du prix limite sniper", options = ["RETRACE", "FVG_EDGE"], group = grpEntry)
+PendingExpiryBars = input.int(6, "Expiration de l'ordre limite (bougies M5)", minval = 1, group = grpEntry)
+
+grpVeto = "Vetos"
+UseLiquidityVeto   = input.bool(false, "Veto liquidité évidente (highs/lows égaux devant le trade)", group = grpVeto)
+LiquidityTolPoints = input.int(30, "Tolérance d'égalité des highs/lows (ticks)", minval = 1, group = grpVeto)
+
+grpRisk = "Risque"
+RiskPercent    = input.float(0.5, "Risque par trade (% de l'équité)", minval = 0.01, step = 0.1, group = grpRisk)
+SLBufferPoints = input.int(30, "Buffer du SL au-delà de l'origine de l'impulsion (ticks)", minval = 0, group = grpRisk)
+
+grpMgmt = "Gestion de position"
+BEBufferPoints       = input.int(10, "Buffer du breakeven (ticks)", minval = 0, group = grpMgmt)
+UseStructureTrailing = input.bool(false, "Trailing sur structure M5 (swing highs/lows)", group = grpMgmt)
+TrailBufferPoints    = input.int(30, "Buffer du trailing (ticks)", minval = 0, group = grpMgmt)
+
+grpGuard = "Garde-fous"
+MaxTradesPerDay     = input.int(3, "Trades maximum par jour", minval = 1, group = grpGuard)
+DailyMaxLossPercent = input.float(2.0, "Stop journalier (% de l'équité en début de journée)", minval = 0.1, group = grpGuard)
+
+// ───────────────────────────────────────────────────────────────────
+// CALCULS DE BASE
+// ───────────────────────────────────────────────────────────────────
+tick  = syminfo.mintick
+atr   = ta.atr(14)          // ATR(14) M5
+ema50 = ta.ema(close, 50)   // EMA50 M5 (veto sur-extension)
+
+// Kill zones : TradingView connaît les fuseaux IANA, pas besoin
+// d'offset serveur comme en MT5 — on utilise directement l'heure de
+// La Réunion (UTC+4).
+inKillZone = not UseKillZones or not na(time(timeframe.period, "1100-1500,1700-2000", "Indian/Reunion"))
+
+// Swings M5 (fractale 2/2) pour le trailing sur structure
+plM5 = ta.pivotlow(low, 2, 2)
+phM5 = ta.pivothigh(high, 2, 2)
+var float lastSwingLow  = na
+var float lastSwingHigh = na
+if not na(plM5)
+    lastSwingLow := plM5
+if not na(phM5)
+    lastSwingHigh := phM5
+
+// ───────────────────────────────────────────────────────────────────
+// BIAIS M15 (calculé en arrière-plan via request.security)
+// BULL : close > EMA50 M15 ET dernier swing low > swing low précédent
+// BEAR : inverse. Sinon NEUTRE (0).
+// ───────────────────────────────────────────────────────────────────
+f_biasM15() =>
+    e15 = ta.ema(close, 50)
+    pl  = ta.pivotlow(low, 2, 2)
+    ph  = ta.pivothigh(high, 2, 2)
+    var float lastPL = na
+    var float prevPL = na
+    var float lastPH = na
+    var float prevPH = na
+    if not na(pl)
+        prevPL := lastPL
+        lastPL := pl
+    if not na(ph)
+        prevPH := lastPH
+        lastPH := ph
+    bull = close > e15 and not na(prevPL) and lastPL > prevPL
+    bear = close < e15 and not na(prevPH) and lastPH < prevPH
+    bull ? 1 : bear ? -1 : 0
+
+biasM15 = request.security(syminfo.tickerid, "15", f_biasM15(), lookahead = barmerge.lookahead_off)
+
+// ───────────────────────────────────────────────────────────────────
+// COMPTEURS JOURNALIERS (reset à minuit, fuseau de la bourse)
+// ───────────────────────────────────────────────────────────────────
+tDay   = time("D")
+newDay = tDay != nz(tDay[1])
+
+var int   tradesToday   = 0
+var float netAtDayStart = 0.0
+var float eqAtDayStart  = na
+var bool  dailyStopHit  = false
+
+if newDay
+    tradesToday   := 0
+    netAtDayStart := strategy.netprofit
+    eqAtDayStart  := strategy.equity
+    dailyStopHit  := false
+
+// Comptage des trades ouverts aujourd'hui
+entriesCount = strategy.closedtrades + strategy.opentrades
+if entriesCount > nz(entriesCount[1])
+    tradesToday += entriesCount - nz(entriesCount[1])
+
+// Stop journalier sur le P&L réalisé du jour
+dailyPnL = strategy.netprofit - netAtDayStart
+if not dailyStopHit and not na(eqAtDayStart) and dailyPnL <= -DailyMaxLossPercent / 100.0 * eqAtDayStart
+    dailyStopHit := true
+
+// ───────────────────────────────────────────────────────────────────
+// DÉTECTION D'IMPULSION — sur bougies clôturées uniquement
+// Le script s'exécute à la clôture de chaque bougie : la bougie
+// candidate est l'index [1], la bougie de confirmation (FVG) est la
+// bougie courante clôturée [0], la bougie plus ancienne est [2].
+// (Équivalent exact des index 2/1/3 de la version MQL5 évaluée à
+// l'ouverture de la bougie 0.)
+// ───────────────────────────────────────────────────────────────────
+dirC  = close[1] > open[1] ? 1 : close[1] < open[1] ? -1 : 0
+body1 = math.abs(close[1] - open[1])
+rng1  = high[1] - low[1]
+
+// a) Corps de la bougie candidate >= multiple d'ATR
+critBody = dirC != 0 and body1 >= ImpulseATRMult * atr[1]
+
+// b) Clôture dans les 20 % extrêmes du range (peu de mèche dans le sens du mouvement)
+critClose = dirC > 0 ? close[1] >= high[1] - 0.20 * rng1 :
+            dirC < 0 ? close[1] <= low[1]  + 0.20 * rng1 : false
+
+// c) FVG complet : bull si low(confirm) > high(ancienne) ; bear inverse
+fvgBull   = dirC > 0 and low  > high[2]
+fvgBear   = dirC < 0 and high < low[2]
+hasFVG    = fvgBull or fvgBear
+fvgTop    = fvgBull ? low     : fvgBear ? low[2] : na
+fvgBottom = fvgBull ? high[2] : fvgBear ? high   : na
+
+// d) BOS : cassure du plus haut/bas des 20 bougies précédant la candidate
+hh20 = ta.highest(high, 20)[2]
+ll20 = ta.lowest(low, 20)[2]
+critBOS = dirC > 0 ? high[1] > hh20 : dirC < 0 ? low[1] < ll20 : false
+
+score = (critBody ? 1 : 0) + (critClose ? 1 : 0) + (hasFVG ? 1 : 0) + (critBOS ? 1 : 0)
+
+// ───────────────────────────────────────────────────────────────────
+// VETOS
+// ───────────────────────────────────────────────────────────────────
+// Sur-extension : on n'achète pas un mouvement épuisé
+overext = math.abs(close - ema50) > OverextATRMult * atr
+
+// Liquidité évidente : deux highs (ou lows) quasi égaux dans les 30
+// dernières bougies, situés juste devant le sens du trade
+f_liquidityAhead(int dir) =>
+    tol   = LiquidityTolPoints * tick
+    found = false
+    if dir != 0 and atr > 0
+        for i = 0 to 27
+            for j = i + 2 to 29
+                a = dir > 0 ? high[i] : low[i]
+                b = dir > 0 ? high[j] : low[j]
+                if math.abs(a - b) <= tol
+                    lvl = dir > 0 ? math.max(a, b) : math.min(a, b)
+                    if dir > 0 and lvl > close and lvl - close < 1.5 * atr
+                        found := true
+                    if dir < 0 and lvl < close and close - lvl < 1.5 * atr
+                        found := true
+    found
+
+liqVeto = UseLiquidityVeto and f_liquidityAhead(dirC)
+
+// ───────────────────────────────────────────────────────────────────
+// ÉTAT DE LA POSITION / DE L'ORDRE EN ATTENTE
+// ───────────────────────────────────────────────────────────────────
+var float sigSL         = na    // SL du signal en cours
+var float sigTP         = na    // TP du signal en cours
+var float entryR        = na    // 1R (distance de risque initiale, en prix)
+var bool  pendingActive = false // ordre limite sniper en attente
+var int   pendingBar    = na    // bougie où l'ordre a été posé
+var bool  beDone        = false // breakeven déjà effectué
+var bool  reachedHalfR  = false // +0.5R atteint au moins une fois
+var float slCur         = na    // SL courant (BE / trailing)
+
+inPos      = strategy.position_size != 0
+justFilled = inPos and not inPos[1]
+justClosed = not inPos and inPos[1]
+
+// Transition : entrée exécutée (market ou limite sniper)
+if justFilled
+    pendingActive := false
+    beDone        := false
+    reachedHalfR  := false
+    slCur         := sigSL
+    entryR        := math.abs(strategy.opentrades.entry_price(0) - sigSL)
+
+// Transition : position clôturée → retour en SCAN
+if justClosed
+    slCur        := na
+    entryR       := na
+    beDone       := false
+    reachedHalfR := false
+
+// Ordre limite en attente : expiration + garde-fous journaliers
+if pendingActive and not inPos
+    if dailyStopHit or tradesToday >= MaxTradesPerDay
+        strategy.cancel("IH")
+        pendingActive := false
+    else if bar_index - pendingBar >= PendingExpiryBars
+        strategy.cancel("IH")
+        pendingActive := false
+
+// ───────────────────────────────────────────────────────────────────
+// GESTION DE POSITION : breakeven, sortie temporelle, trailing
+// ───────────────────────────────────────────────────────────────────
+if inPos
+    dirP = strategy.position_size > 0 ? 1 : -1
+    ep   = strategy.opentrades.entry_price(0)
+    // Reconstruction de 1R si perdu (chargement du script en cours de trade)
+    if na(entryR) or entryR <= 0
+        entryR := not na(sigTP) and RiskReward > 0 ? math.abs(sigTP - ep) / RiskReward : math.abs(ep - nz(slCur, ep - tick))
+    // Excursion favorable de la bougie (le mieux que Pine permette sans ticks)
+    favor = dirP > 0 ? high - ep : ep - low
+    if favor >= 0.5 * entryR
+        reachedHalfR := true
+    // Breakeven à +1R (+ petit buffer)
+    if not beDone and favor >= entryR
+        slCur  := dirP > 0 ? ep + BEBufferPoints * tick : ep - BEBufferPoints * tick
+        beDone := true
+    // Trailing sur structure (optionnel, seulement après le breakeven)
+    if UseStructureTrailing and beDone
+        if dirP > 0 and not na(lastSwingLow)
+            newSL = lastSwingLow - TrailBufferPoints * tick
+            if newSL > slCur and newSL < close
+                slCur := newSL
+        if dirP < 0 and not na(lastSwingHigh)
+            newSL = lastSwingHigh + TrailBufferPoints * tick
+            if newSL < slCur and newSL > close
+                slCur := newSL
+    // Sortie temporelle : une impulsion qui ne suit pas est morte
+    barsIn = bar_index - strategy.opentrades.entry_bar_index(0)
+    if not reachedHalfR and barsIn >= StagnationBars
+        strategy.close("IH", comment = "Stagnation")
+    // (Ré)armement du SL/TP avec les valeurs courantes
+    strategy.exit("IH-x", "IH", stop = slCur, limit = sigTP)
+
+// ───────────────────────────────────────────────────────────────────
+// SIGNAL & ENTRÉE
+// ───────────────────────────────────────────────────────────────────
+canTrade = not inPos and not pendingActive and not dailyStopHit and tradesToday < MaxTradesPerDay
+atrOK    = atr >= MinATRPoints * tick
+biasOK   = not UseBiasFilter or (dirC > 0 and biasM15 == 1) or (dirC < 0 and biasM15 == -1)
+
+// Score de la dernière bougie candidate évaluée (pour l'affichage)
+var int lastScore = 0
+if canTrade and inKillZone and dirC != 0
+    lastScore := score
+
+signal = canTrade and inKillZone and atrOK and dirC != 0 and score >= MinScore and biasOK and not overext and not liqVeto
+
+if signal
+    // SL à l'origine de l'impulsion + buffer
+    slSig = dirC > 0 ? low[1] - SLBufferPoints * tick : high[1] + SLBufferPoints * tick
+    // Prix d'entrée de référence
+    float entrySig = na
+    if EntryModeS == "SNIPER"
+        entrySig := SniperRefS == "FVG_EDGE" and hasFVG ?
+             (dirC > 0 ? fvgTop : fvgBottom) :
+             (dirC > 0 ? high[1] - RetracePct / 100.0 * rng1 : low[1] + RetracePct / 100.0 * rng1)
+    refEntry = EntryModeS == "SNIPER" ? entrySig : close
+    slDist   = math.abs(refEntry - slSig)
+    if slDist > 0
+        tpSig = dirC > 0 ? refEntry + RiskReward * slDist : refEntry - RiskReward * slDist
+        // Lot par % de risque de l'équité (perte = distance SL × valeur du point)
+        riskMoney = strategy.equity * RiskPercent / 100.0
+        qty       = riskMoney / (slDist * syminfo.pointvalue)
+        if qty > 0
+            sigSL := slSig
+            sigTP := tpSig
+            if EntryModeS == "SNIPER"
+                strategy.entry("IH", dirC > 0 ? strategy.long : strategy.short, qty = qty, limit = entrySig, comment = "SNIPER")
+                pendingActive := true
+                pendingBar    := bar_index
+            else
+                strategy.entry("IH", dirC > 0 ? strategy.long : strategy.short, qty = qty, comment = "AGG")
+            // Pré-armement du SL/TP : actif dès l'exécution de l'entrée
+            strategy.exit("IH-x", "IH", stop = slSig, limit = tpSig)
+
+// ───────────────────────────────────────────────────────────────────
+// AFFICHAGE : flèches, rectangle FVG, tableau d'état
+// ───────────────────────────────────────────────────────────────────
+plotshape(signal and dirC > 0, "Impulsion haussière", style = shape.triangleup,
+     location = location.belowbar, color = color.new(color.lime, 0), size = size.small, offset = -1)
+plotshape(signal and dirC < 0, "Impulsion baissière", style = shape.triangledown,
+     location = location.abovebar, color = color.new(color.red, 0), size = size.small, offset = -1)
+
+if signal and hasFVG
+    box.new(bar_index - 2, fvgTop, bar_index + 2, fvgBottom,
+         border_color = dirC > 0 ? color.new(color.blue, 40) : color.new(color.orange, 40),
+         bgcolor = dirC > 0 ? color.new(color.blue, 80) : color.new(color.orange, 80))
+
+// État de la machine (équivalent du Comment() MQL5)
+state = inPos ? (beDone ? "MANAGE" : "IN_TRADE") :
+     signal ? "IMPULSE_DETECTED" :
+     pendingActive ? "WAIT_PULLBACK" :
+     (dailyStopHit or tradesToday >= MaxTradesPerDay) ? "FLAT" : "SCAN"
+biasTxt = biasM15 == 1 ? "BULL" : biasM15 == -1 ? "BEAR" : "NEUTRE"
+
+var table infoT = table.new(position.top_right, 2, 6, bgcolor = color.new(color.black, 75), border_width = 1, border_color = color.new(color.gray, 60))
+if barstate.islast
+    table.cell(infoT, 0, 0, "État",           text_color = color.silver, text_halign = text.align_left, text_size = size.small)
+    table.cell(infoT, 1, 0, state,            text_color = color.white,  text_size = size.small)
+    table.cell(infoT, 0, 1, "Biais M15",      text_color = color.silver, text_halign = text.align_left, text_size = size.small)
+    table.cell(infoT, 1, 1, biasTxt,          text_color = biasM15 == 1 ? color.lime : biasM15 == -1 ? color.red : color.gray, text_size = size.small)
+    table.cell(infoT, 0, 2, "Dernier score",  text_color = color.silver, text_halign = text.align_left, text_size = size.small)
+    table.cell(infoT, 1, 2, str.tostring(lastScore) + "/4 (min " + str.tostring(MinScore) + ")", text_color = color.white, text_size = size.small)
+    table.cell(infoT, 0, 3, "Trades du jour", text_color = color.silver, text_halign = text.align_left, text_size = size.small)
+    table.cell(infoT, 1, 3, str.tostring(tradesToday) + "/" + str.tostring(MaxTradesPerDay), text_color = color.white, text_size = size.small)
+    table.cell(infoT, 0, 4, "P&L du jour",    text_color = color.silver, text_halign = text.align_left, text_size = size.small)
+    table.cell(infoT, 1, 4, str.tostring(dailyPnL, "#.##"), text_color = dailyPnL >= 0 ? color.lime : color.red, text_size = size.small)
+    table.cell(infoT, 0, 5, "Stop journalier", text_color = color.silver, text_halign = text.align_left, text_size = size.small)
+    table.cell(infoT, 1, 5, dailyStopHit ? "ACTIF" : "non", text_color = dailyStopHit ? color.red : color.gray, text_size = size.small)
